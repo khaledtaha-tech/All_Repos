@@ -69,6 +69,7 @@ function getStoredMetadata(): array {
                     'prompt_tool' => (array)($decoded['prompt_tool'] ?? []),
                     'live_url' => (array)($decoded['live_url'] ?? []),
                     'deployed_branch' => (array)($decoded['deployed_branch'] ?? []),
+                    'extra_deployments' => (array)($decoded['extra_deployments'] ?? []),
                     'notes' => (array)($decoded['notes'] ?? ['completed' => '', 'next_steps' => '']),
                     'updated_at' => $decoded['updated_at'] ?? null,
                 ];
@@ -83,6 +84,7 @@ function getStoredMetadata(): array {
         'prompt_tool' => [],
         'live_url' => [],
         'deployed_branch' => [],
+        'extra_deployments' => [],
         'notes' => ['completed' => '', 'next_steps' => ''],
         'updated_at' => null,
     ];
@@ -112,6 +114,7 @@ function saveStoredMetadata(array $metadata): bool {
         'prompt_tool' => (array)($metadata['prompt_tool'] ?? []),
         'live_url' => (array)($metadata['live_url'] ?? []),
         'deployed_branch' => (array)($metadata['deployed_branch'] ?? []),
+        'extra_deployments' => (array)($metadata['extra_deployments'] ?? []),
         'notes' => [
             'completed' => (string)($metadata['notes']['completed'] ?? ''),
             'next_steps' => (string)($metadata['notes']['next_steps'] ?? ''),
@@ -138,7 +141,7 @@ if ($action === 'metadata' || $action === 'save_metadata' || $action === 'sync_m
             $batchData = $input['metadata'] ?? $input;
             if (is_array($batchData)) {
                 $isFullSync = !empty($input['full_sync']) || ($action === 'save_metadata' && isset($input['metadata']));
-                foreach (['database', 'auth', 'ai_tool', 'prompt_tool', 'live_url', 'deployed_branch'] as $field) {
+                foreach (['database', 'auth', 'ai_tool', 'prompt_tool', 'live_url', 'deployed_branch', 'extra_deployments'] as $field) {
                     if (isset($batchData[$field]) && is_array($batchData[$field])) {
                         if ($isFullSync) {
                             $metadata[$field] = $batchData[$field];
@@ -168,7 +171,8 @@ if ($action === 'metadata' || $action === 'save_metadata' || $action === 'sync_m
         $repoName = trim((string)($input['repo'] ?? $input['name'] ?? ''));
         $repoId = !empty($input['repo_id']) ? (string)$input['repo_id'] : null;
         $field = trim((string)($input['field'] ?? ''));
-        $value = trim((string)($input['value'] ?? ''));
+        $rawVal = $input['value'] ?? '';
+        $value = is_array($rawVal) ? $rawVal : trim((string)$rawVal);
 
         // Normalize field names
         if ($field === 'db' || $field === 'db_tracker') $field = 'database';
@@ -177,13 +181,14 @@ if ($action === 'metadata' || $action === 'save_metadata' || $action === 'sync_m
         if ($field === 'prompt' || $field === 'prompt_tools') $field = 'prompt_tool';
         if ($field === 'custom_live_url' || $field === 'live' || $field === 'live_app') $field = 'live_url';
         if ($field === 'branch' || $field === 'publish_branch' || $field === 'deploy_branch') $field = 'deployed_branch';
+        if ($field === 'deployments' || $field === 'branch_deployments') $field = 'extra_deployments';
 
-        $validFields = ['database', 'auth', 'ai_tool', 'prompt_tool', 'live_url', 'deployed_branch'];
+        $validFields = ['database', 'auth', 'ai_tool', 'prompt_tool', 'live_url', 'deployed_branch', 'extra_deployments'];
         if (empty($repoName) || !in_array($field, $validFields, true)) {
             http_response_code(400);
             echo json_encode([
                 'success' => false,
-                'error' => 'Invalid parameters. "repo" and a valid "field" (database, auth, ai_tool, prompt_tool, live_url, deployed_branch) are required.',
+                'error' => 'Invalid parameters. "repo" and a valid "field" (database, auth, ai_tool, prompt_tool, live_url, deployed_branch, extra_deployments) are required.',
                 'code' => 'INVALID_PARAMS',
             ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
             exit;
@@ -193,15 +198,34 @@ if ($action === 'metadata' || $action === 'save_metadata' || $action === 'sync_m
             $metadata[$field] = [];
         }
 
-        if ($value === '' || $value === 'none') {
-            unset($metadata[$field][$repoName]);
-            if ($repoId) {
-                unset($metadata[$field][$repoId]);
+        if ($field === 'extra_deployments') {
+            if (is_string($value)) {
+                $decodedVal = json_decode($value, true);
+                $value = is_array($decodedVal) ? $decodedVal : [];
+            }
+            if (empty($value)) {
+                unset($metadata['extra_deployments'][$repoName]);
+                if ($repoId) {
+                    unset($metadata['extra_deployments'][$repoId]);
+                }
+            } else {
+                $cleanList = array_values((array)$value);
+                $metadata['extra_deployments'][$repoName] = $cleanList;
+                if ($repoId) {
+                    $metadata['extra_deployments'][$repoId] = $cleanList;
+                }
             }
         } else {
-            $metadata[$field][$repoName] = $value;
-            if ($repoId) {
-                $metadata[$field][$repoId] = $value;
+            if ($value === '' || $value === 'none') {
+                unset($metadata[$field][$repoName]);
+                if ($repoId) {
+                    unset($metadata[$field][$repoId]);
+                }
+            } else {
+                $metadata[$field][$repoName] = $value;
+                if ($repoId) {
+                    $metadata[$field][$repoId] = $value;
+                }
             }
         }
 
@@ -282,6 +306,7 @@ if ($cacheEnabled && !$forceRefresh && file_exists($cacheFile)) {
                         'prompt_tool' => $currentMetadata['prompt_tool'][$rName] ?? ($currentMetadata['prompt_tool'][$rId] ?? null),
                         'live_url' => $currentMetadata['live_url'][$rName] ?? ($currentMetadata['live_url'][$rId] ?? null),
                         'deployed_branch' => $currentMetadata['deployed_branch'][$rName] ?? ($currentMetadata['deployed_branch'][$rId] ?? null),
+                        'extra_deployments' => (array)($currentMetadata['extra_deployments'][$rName] ?? ($currentMetadata['extra_deployments'][$rId] ?? [])),
                     ];
                 }
                 unset($cRepo);
@@ -1229,6 +1254,7 @@ while ($page <= $maxPages) {
                 'prompt_tool' => $currentMetadata['prompt_tool'][$repo['name']] ?? ($currentMetadata['prompt_tool'][(string)$repo['id']] ?? null),
                 'live_url' => $currentMetadata['live_url'][$repo['name']] ?? ($currentMetadata['live_url'][(string)$repo['id']] ?? null),
                 'deployed_branch' => $currentMetadata['deployed_branch'][$repo['name']] ?? ($currentMetadata['deployed_branch'][(string)$repo['id']] ?? null),
+                'extra_deployments' => (array)($currentMetadata['extra_deployments'][$repo['name']] ?? ($currentMetadata['extra_deployments'][(string)$repo['id']] ?? [])),
             ],
             'license' => isset($repo['license']) && is_array($repo['license']) ? [
                 'key' => $repo['license']['key'] ?? '',

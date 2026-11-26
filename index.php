@@ -756,6 +756,118 @@
         </div>
     </div>
 
+    <!-- Add / Edit Live Branch Deployment Modal Dialog -->
+    <div id="addDeploymentModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4">
+        <!-- Backdrop -->
+        <div id="addDeploymentModalBackdrop" class="fixed inset-0 bg-black/75 backdrop-blur-sm transition-opacity"></div>
+        <!-- Modal Card -->
+        <div class="relative bg-[#161b22] border border-[#30363d] rounded-2xl shadow-2xl max-w-lg w-full p-6 z-10 space-y-4">
+            <div class="flex items-start justify-between gap-3">
+                <div class="flex items-center gap-2.5">
+                    <div class="p-2 rounded-lg bg-blue-500/20 border border-blue-500/40 text-blue-400">
+                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/></svg>
+                    </div>
+                    <div>
+                        <h3 id="addDeploymentModalTitle" class="text-base font-bold text-white tracking-tight">Add Live Branch Deployment</h3>
+                        <p id="addDeploymentModalRepoName" class="text-xs text-[#8b949e] font-mono"></p>
+                    </div>
+                </div>
+                <button id="closeAddDeploymentModalBtn" type="button" class="p-1.5 rounded-lg text-[#8b949e] hover:text-white hover:bg-[#21262d] transition" title="Close (Esc)">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                </button>
+            </div>
+
+            <form id="addDeploymentForm" onsubmit="return false;" class="space-y-4">
+                <input type="hidden" id="addDeploymentIdInput" value="">
+                
+                <div>
+                    <label for="addDeploymentBranchSelect" class="block text-xs font-semibold text-[#c9d1d9] mb-1.5">
+                        Deployed Branch <span class="text-[#f85149]">*</span>
+                    </label>
+                    <div class="space-y-2">
+                        <select id="addDeploymentBranchSelect"
+                                class="w-full bg-[#0d1117] border border-[#30363d] rounded-lg px-3 py-2 text-sm text-[#e6edf3] focus:border-[#58a6ff] focus:ring-1 focus:ring-[#58a6ff] focus:outline-none transition font-mono">
+                        </select>
+                        <div id="addDeploymentCustomBranchContainer" class="hidden">
+                            <input type="text" id="addDeploymentCustomBranchInput"
+                                   class="w-full bg-[#0d1117] border border-[#30363d] rounded-lg px-3 py-2 text-sm text-[#e6edf3] placeholder-[#8b949e] focus:border-[#58a6ff] focus:ring-1 focus:ring-[#58a6ff] focus:outline-none transition font-mono"
+                                   placeholder="Enter custom branch name (e.g. v2-production, feat/client-demo)...">
+                        </div>
+                    </div>
+                </div>
+
+                <div>
+                    <label for="addDeploymentUrlInput" class="block text-xs font-semibold text-[#c9d1d9] mb-1.5">
+                        Live App URL <span class="text-[#f85149]">*</span>
+                    </label>
+                    <input type="url" id="addDeploymentUrlInput"
+                           class="w-full bg-[#0d1117] border border-[#30363d] rounded-lg px-3 py-2 text-sm text-[#e6edf3] placeholder-[#8b949e] focus:border-[#58a6ff] focus:ring-1 focus:ring-[#58a6ff] focus:outline-none transition font-mono"
+                           placeholder="https://v2.myhostingerapp.com"
+                           autocomplete="off" spellcheck="false" required>
+                    <p class="text-[11px] text-[#8b949e] mt-1">Direct URL for this branch deployment (e.g. secondary Hostinger domain, staging environment)</p>
+                </div>
+
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <label for="addDeploymentDbSelect" class="block text-xs font-semibold text-[#c9d1d9] mb-1.5">Database</label>
+                        <select id="addDeploymentDbSelect"
+                                class="w-full bg-[#0d1117] border border-[#30363d] rounded-lg px-3 py-2 text-xs text-[#e6edf3] focus:border-[#58a6ff] focus:ring-1 focus:ring-[#58a6ff] focus:outline-none transition">
+                            <option value="none">None / Unassigned</option>
+                            <option value="MySQL">MySQL</option>
+                            <option value="PostgreSQL">PostgreSQL</option>
+                            <option value="SQLite">SQLite</option>
+                            <option value="MongoDB">MongoDB</option>
+                            <option value="Redis">Redis</option>
+                            <option value="Firebase">Firebase</option>
+                            <option value="Supabase">Supabase</option>
+                            <option value="Prisma">Prisma</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="addDeploymentAuthSelect" class="block text-xs font-semibold text-[#c9d1d9] mb-1.5">Auth / Login</label>
+                        <select id="addDeploymentAuthSelect"
+                                class="w-full bg-[#0d1117] border border-[#30363d] rounded-lg px-3 py-2 text-xs text-[#e6edf3] focus:border-[#58a6ff] focus:ring-1 focus:ring-[#58a6ff] focus:outline-none transition">
+                            <option value="none">None</option>
+                            <option value="in_progress">In Progress</option>
+                            <option value="done">Done</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <label for="addDeploymentAiSelect" class="block text-xs font-semibold text-[#c9d1d9] mb-1.5">AI Dev Tool</label>
+                        <select id="addDeploymentAiSelect"
+                                class="w-full bg-[#0d1117] border border-[#30363d] rounded-lg px-3 py-2 text-xs text-[#e6edf3] focus:border-[#58a6ff] focus:ring-1 focus:ring-[#58a6ff] focus:outline-none transition">
+                        </select>
+                    </div>
+                    <div>
+                        <label for="addDeploymentPromptSelect" class="block text-xs font-semibold text-[#c9d1d9] mb-1.5">Prompt / Explainer</label>
+                        <select id="addDeploymentPromptSelect"
+                                class="w-full bg-[#0d1117] border border-[#30363d] rounded-lg px-3 py-2 text-xs text-[#e6edf3] focus:border-[#58a6ff] focus:ring-1 focus:ring-[#58a6ff] focus:outline-none transition">
+                        </select>
+                    </div>
+                </div>
+
+                <div>
+                    <label for="addDeploymentNotesInput" class="block text-xs font-semibold text-[#c9d1d9] mb-1.5">Notes / Description</label>
+                    <input type="text" id="addDeploymentNotesInput"
+                           class="w-full bg-[#0d1117] border border-[#30363d] rounded-lg px-3 py-1.5 text-xs text-[#e6edf3] placeholder-[#8b949e] focus:border-[#58a6ff] focus:ring-1 focus:ring-[#58a6ff] focus:outline-none transition"
+                           placeholder="e.g. Staging deployment on subdomain...">
+                </div>
+
+                <div class="flex items-center justify-end gap-2 pt-2 border-t border-[#30363d]">
+                    <button id="cancelAddDeploymentBtn" type="button" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#21262d] hover:bg-[#30363d] text-[#c9d1d9] border border-[#30363d] transition">
+                        Cancel
+                    </button>
+                    <button id="saveAddDeploymentBtn" type="submit" class="px-4 py-1.5 rounded-lg text-xs font-semibold bg-[#238636] hover:bg-[#2ea043] text-white shadow transition">
+                        Save Deployment
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
     <!-- Work Notes & Progress Side Drawer -->
     <div id="notesDrawer" class="fixed inset-0 z-50 pointer-events-none transition-visibility duration-300 invisible">
         <!-- Backdrop -->

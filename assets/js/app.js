@@ -33,10 +33,12 @@
             ai_tool: {},
             prompt_tool: {},
             live_url: {},
-            deployed_branch: {}
+            deployed_branch: {},
+            extra_deployments: {}
         },
         editingLiveUrlRepo: null,
         editingBranchRepo: null,
+        editingDeployment: null,
         hasUnsavedChanges: false,
         isSyncingMetadata: false,
     };
@@ -297,6 +299,17 @@
         }
     }
 
+    const EXTRA_DEPLOYMENTS_STORAGE_KEY = 'all_repos_extra_deployments';
+
+    function getExtraDeploymentsMap() {
+        try {
+            const stored = localStorage.getItem(EXTRA_DEPLOYMENTS_STORAGE_KEY);
+            return stored ? JSON.parse(stored) : {};
+        } catch (e) {
+            return {};
+        }
+    }
+
     /**
      * Save current state.metadata to browser localStorage
      */
@@ -308,6 +321,7 @@
             localStorage.setItem(PROMPT_TOOLS_STORAGE_KEY, JSON.stringify(state.metadata.prompt_tool || {}));
             localStorage.setItem(LIVE_URLS_STORAGE_KEY, JSON.stringify(state.metadata.live_url || {}));
             localStorage.setItem(DEPLOYED_BRANCH_STORAGE_KEY, JSON.stringify(state.metadata.deployed_branch || {}));
+            localStorage.setItem(EXTRA_DEPLOYMENTS_STORAGE_KEY, JSON.stringify(state.metadata.extra_deployments || {}));
         } catch (e) {
             console.error('Failed to save metadata to localStorage:', e);
         }
@@ -323,6 +337,7 @@
         state.metadata.prompt_tool = getPromptToolsMap();
         state.metadata.live_url = getCustomLiveUrlsMap();
         state.metadata.deployed_branch = getDeployedBranchesMap();
+        state.metadata.extra_deployments = getExtraDeploymentsMap();
     }
 
     /**
@@ -339,6 +354,7 @@
         const localPrompt = getPromptToolsMap();
         const localLiveUrl = getCustomLiveUrlsMap();
         const localBranch = getDeployedBranchesMap();
+        const localExtra = getExtraDeploymentsMap();
 
         const sDb = (serverMetadata && serverMetadata.database) || {};
         const sAuth = (serverMetadata && serverMetadata.auth) || {};
@@ -346,6 +362,7 @@
         const sPrompt = (serverMetadata && serverMetadata.prompt_tool) || {};
         const sLiveUrl = (serverMetadata && (serverMetadata.live_url || serverMetadata.custom_live_url)) || {};
         const sBranch = (serverMetadata && serverMetadata.deployed_branch) || {};
+        const sExtra = (serverMetadata && serverMetadata.extra_deployments) || {};
 
         // Merge: combine local and server, preserving all explicit entries
         state.metadata.database = { ...localDb, ...sDb };
@@ -354,6 +371,7 @@
         state.metadata.prompt_tool = { ...localPrompt, ...sPrompt };
         state.metadata.live_url = { ...localLiveUrl, ...sLiveUrl };
         state.metadata.deployed_branch = { ...localBranch, ...sBranch };
+        state.metadata.extra_deployments = { ...localExtra, ...sExtra };
 
         // Also check if any repository entity from API has embedded user_metadata
         if (Array.isArray(state.repositories)) {
@@ -384,6 +402,14 @@
                     if (repo.user_metadata.deployed_branch !== null && repo.user_metadata.deployed_branch !== undefined) {
                         if (state.metadata.deployed_branch[name] === undefined) state.metadata.deployed_branch[name] = repo.user_metadata.deployed_branch;
                         if (id && state.metadata.deployed_branch[id] === undefined) state.metadata.deployed_branch[id] = repo.user_metadata.deployed_branch;
+                    }
+                    if (Array.isArray(repo.user_metadata.extra_deployments) && repo.user_metadata.extra_deployments.length > 0) {
+                        if (!state.metadata.extra_deployments[name] || state.metadata.extra_deployments[name].length === 0) {
+                            state.metadata.extra_deployments[name] = repo.user_metadata.extra_deployments;
+                        }
+                        if (id && (!state.metadata.extra_deployments[id] || state.metadata.extra_deployments[id].length === 0)) {
+                            state.metadata.extra_deployments[id] = repo.user_metadata.extra_deployments;
+                        }
                     }
                 }
             });
@@ -492,6 +518,7 @@
                 prompt_tool: state.metadata.prompt_tool || {},
                 live_url: state.metadata.live_url || {},
                 deployed_branch: state.metadata.deployed_branch || {},
+                extra_deployments: state.metadata.extra_deployments || {},
                 notes: {
                     completed: completedNotes,
                     next_steps: nextStepsNotes
@@ -1237,6 +1264,567 @@
     }
 
     /**
+     * Retrieve extra live deployments for a repository
+     * Returns: Array of deployment objects [ { id, deployed_branch, custom_url, database, auth, ai_tool, prompt_explainer, notes } ]
+     */
+    function getRepoExtraDeployments(repo) {
+        if (!repo) return [];
+        const name = typeof repo === 'string' ? repo : repo.name;
+        const id = (typeof repo === 'object' && repo && repo.id) ? String(repo.id) : null;
+        const list = (state.metadata.extra_deployments && (state.metadata.extra_deployments[name] || (id && state.metadata.extra_deployments[id]))) || [];
+        return Array.isArray(list) ? list : [];
+    }
+
+    /**
+     * Save extra live deployments for a repository locally and to server
+     */
+    function saveRepoExtraDeployments(repoName, list, repoId) {
+        if (!state.metadata.extra_deployments) {
+            state.metadata.extra_deployments = {};
+        }
+        const cleanList = Array.isArray(list) ? list : [];
+        state.metadata.extra_deployments[repoName] = cleanList;
+        if (repoId) {
+            state.metadata.extra_deployments[String(repoId)] = cleanList;
+        }
+
+        const targetRepo = state.repositories.find(r => r.name === repoName || (repoId && r.id === repoId));
+        if (targetRepo && targetRepo.user_metadata) {
+            targetRepo.user_metadata.extra_deployments = cleanList;
+        }
+
+        saveAllMetadataToLocalStorage();
+        markUnsavedChanges();
+        saveExtraDeploymentsToServer(repoName, cleanList, repoId);
+
+        // Re-render table and grid view
+        if (state.viewMode === 'grid') {
+            renderGridView();
+        } else {
+            renderListView();
+        }
+    }
+
+    /**
+     * Persist extra deployments to server via api.php
+     */
+    async function saveExtraDeploymentsToServer(repoName, list, repoId) {
+        try {
+            await fetch('api.php?action=save_metadata', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json'
+                },
+                body: JSON.stringify({
+                    repo: repoName,
+                    repo_id: repoId || null,
+                    field: 'extra_deployments',
+                    value: list
+                })
+            });
+        } catch (e) {
+            console.error('Failed to save extra deployments to server:', e);
+        }
+    }
+
+    /**
+     * Open Add / Edit Live Branch Deployment Modal Dialog
+     */
+    function openAddDeploymentModal(repoName, repoId, depId = null) {
+        const repo = state.repositories.find(r => r.name === repoName || (repoId && r.id === repoId));
+        if (!repo) return;
+
+        state.editingDeployment = {
+            repoName: repo.name,
+            repoId: repo.id,
+            depId: depId
+        };
+
+        if (elements.addDeploymentModalRepoName) {
+            elements.addDeploymentModalRepoName.textContent = repo.full_name || repo.name;
+        }
+
+        const existingDeployments = getRepoExtraDeployments(repo);
+        let currentDep = null;
+        if (depId) {
+            currentDep = existingDeployments.find(d => String(d.id) === String(depId)) || null;
+        }
+
+        if (elements.addDeploymentModalTitle) {
+            elements.addDeploymentModalTitle.textContent = currentDep ? 'Edit Live Branch Deployment' : 'Add Live Branch Deployment';
+        }
+
+        if (elements.addDeploymentIdInput) {
+            elements.addDeploymentIdInput.value = currentDep ? currentDep.id : '';
+        }
+
+        if (elements.addDeploymentUrlInput) {
+            elements.addDeploymentUrlInput.value = currentDep ? (currentDep.custom_url || '') : '';
+        }
+
+        if (elements.addDeploymentDbSelect) {
+            elements.addDeploymentDbSelect.value = currentDep ? (currentDep.database || 'none') : 'none';
+        }
+
+        if (elements.addDeploymentAuthSelect) {
+            const rawAuth = currentDep ? (currentDep.auth || 'none') : 'none';
+            let normAuth = 'none';
+            if (rawAuth === 'Done' || rawAuth === 'done') normAuth = 'done';
+            else if (rawAuth === 'In Progress' || rawAuth === 'in_progress') normAuth = 'in_progress';
+            elements.addDeploymentAuthSelect.value = normAuth;
+        }
+
+        // Populate AI Tool choices
+        if (elements.addDeploymentAiSelect) {
+            elements.addDeploymentAiSelect.innerHTML = AI_TOOL_CHOICES.map(c => `
+                <option value="${c.value}" ${(currentDep && currentDep.ai_tool === c.value) ? 'selected' : ''}>
+                    ${escapeHtml(c.label)}
+                </option>
+            `).join('');
+            if (currentDep && currentDep.ai_tool) {
+                elements.addDeploymentAiSelect.value = currentDep.ai_tool;
+            } else {
+                elements.addDeploymentAiSelect.value = 'none';
+            }
+        }
+
+        // Populate Prompt Explainer choices
+        if (elements.addDeploymentPromptSelect) {
+            elements.addDeploymentPromptSelect.innerHTML = PROMPT_TOOL_CHOICES.map(c => `
+                <option value="${c.value}" ${(currentDep && currentDep.prompt_explainer === c.value) ? 'selected' : ''}>
+                    ${escapeHtml(c.label)}
+                </option>
+            `).join('');
+            if (currentDep && currentDep.prompt_explainer) {
+                elements.addDeploymentPromptSelect.value = currentDep.prompt_explainer;
+            } else {
+                elements.addDeploymentPromptSelect.value = 'none';
+            }
+        }
+
+        if (elements.addDeploymentNotesInput) {
+            elements.addDeploymentNotesInput.value = currentDep ? (currentDep.notes || '') : '';
+        }
+
+        // Populate Deployed Branch choices
+        const knownBranches = getRepoKnownBranches(repo);
+        const defaultBranch = repo.default_branch || 'main';
+        const targetBranch = currentDep ? (currentDep.deployed_branch || '') : '';
+
+        if (elements.addDeploymentBranchSelect) {
+            const isCustom = Boolean(targetBranch && !knownBranches.includes(targetBranch));
+            let optionsHtml = knownBranches.map(b => `
+                <option value="${escapeHtml(b)}" ${(targetBranch === b || (!targetBranch && b === defaultBranch)) ? 'selected' : ''}>
+                    ${escapeHtml(b)}${b === defaultBranch ? ' *' : ''}
+                </option>
+            `).join('');
+            optionsHtml += `<option value="__CUSTOM__" ${isCustom ? 'selected' : ''}>+ Custom Branch...</option>`;
+            elements.addDeploymentBranchSelect.innerHTML = optionsHtml;
+
+            if (elements.addDeploymentCustomBranchContainer) {
+                if (isCustom) {
+                    elements.addDeploymentCustomBranchContainer.classList.remove('hidden');
+                    if (elements.addDeploymentCustomBranchInput) {
+                        elements.addDeploymentCustomBranchInput.value = targetBranch;
+                    }
+                } else {
+                    elements.addDeploymentCustomBranchContainer.classList.add('hidden');
+                    if (elements.addDeploymentCustomBranchInput) {
+                        elements.addDeploymentCustomBranchInput.value = '';
+                    }
+                }
+            }
+        }
+
+        if (elements.addDeploymentModal) {
+            elements.addDeploymentModal.classList.remove('hidden');
+            setTimeout(() => {
+                if (elements.addDeploymentUrlInput) {
+                    elements.addDeploymentUrlInput.focus();
+                }
+            }, 50);
+        }
+    }
+
+    /**
+     * Close Add / Edit Live Branch Deployment Modal Dialog
+     */
+    function closeAddDeploymentModal() {
+        if (elements.addDeploymentModal) {
+            elements.addDeploymentModal.classList.add('hidden');
+        }
+        state.editingDeployment = null;
+    }
+
+    /**
+     * Handle Add / Edit Deployment Form Submission
+     */
+    function handleAddDeploymentSubmit(e) {
+        if (e && typeof e.preventDefault === 'function') {
+            e.preventDefault();
+        }
+        if (!state.editingDeployment) return;
+        const repoName = state.editingDeployment.repoName;
+        const repoId = state.editingDeployment.repoId;
+        const depId = state.editingDeployment.depId;
+
+        // Resolve branch
+        let branchVal = elements.addDeploymentBranchSelect ? elements.addDeploymentBranchSelect.value : '';
+        if (branchVal === '__CUSTOM__') {
+            branchVal = elements.addDeploymentCustomBranchInput ? elements.addDeploymentCustomBranchInput.value.trim() : '';
+        }
+        if (!branchVal) {
+            showToast('Please specify a valid deployed branch.', 'error');
+            return;
+        }
+
+        // Resolve Live App URL
+        const urlVal = elements.addDeploymentUrlInput ? elements.addDeploymentUrlInput.value.trim() : '';
+        if (!urlVal) {
+            showToast('Please enter a valid Live App URL.', 'error');
+            return;
+        }
+
+        // Database
+        const dbVal = elements.addDeploymentDbSelect ? elements.addDeploymentDbSelect.value : 'none';
+
+        // Auth
+        let authVal = 'None';
+        const rawAuth = elements.addDeploymentAuthSelect ? elements.addDeploymentAuthSelect.value : 'none';
+        if (rawAuth === 'done' || rawAuth === 'Done') authVal = 'Done';
+        else if (rawAuth === 'in_progress' || rawAuth === 'In Progress') authVal = 'In Progress';
+
+        // AI Tool
+        const aiVal = elements.addDeploymentAiSelect ? elements.addDeploymentAiSelect.value : 'none';
+
+        // Prompt Explainer
+        const promptVal = elements.addDeploymentPromptSelect ? elements.addDeploymentPromptSelect.value : 'none';
+
+        // Notes
+        const notesVal = elements.addDeploymentNotesInput ? elements.addDeploymentNotesInput.value.trim() : '';
+
+        const list = [...getRepoExtraDeployments(repoName)];
+        if (depId) {
+            const idx = list.findIndex(d => String(d.id) === String(depId));
+            if (idx >= 0) {
+                list[idx] = {
+                    ...list[idx],
+                    deployed_branch: branchVal,
+                    custom_url: urlVal,
+                    database: dbVal,
+                    auth: authVal,
+                    ai_tool: aiVal,
+                    prompt_explainer: promptVal,
+                    notes: notesVal
+                };
+            } else {
+                list.push({
+                    id: depId,
+                    deployed_branch: branchVal,
+                    custom_url: urlVal,
+                    database: dbVal,
+                    auth: authVal,
+                    ai_tool: aiVal,
+                    prompt_explainer: promptVal,
+                    notes: notesVal
+                });
+            }
+        } else {
+            const newId = 'dep_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+            list.push({
+                id: newId,
+                deployed_branch: branchVal,
+                custom_url: urlVal,
+                database: dbVal,
+                auth: authVal,
+                ai_tool: aiVal,
+                prompt_explainer: promptVal,
+                notes: notesVal
+            });
+        }
+
+        saveRepoExtraDeployments(repoName, list, repoId);
+        showToast(`Deployment for "${branchVal}" saved successfully.`, 'success');
+        closeAddDeploymentModal();
+    }
+
+    /**
+     * Delete an extra live branch deployment
+     */
+    function deleteExtraDeployment(repoName, depId, repoId) {
+        if (!repoName || !depId) return;
+        if (window.confirm && !window.confirm('Are you sure you want to delete this branch deployment?')) {
+            return;
+        }
+
+        const currentList = getRepoExtraDeployments(repoName);
+        const updatedList = currentList.filter(d => String(d.id) !== String(depId));
+        saveRepoExtraDeployments(repoName, updatedList, repoId);
+        showToast('Branch deployment deleted.', 'success');
+    }
+
+    /**
+     * Handle inline branch dropdown change for child deployment row
+     */
+    function handleExtraDeploymentBranchChange(repoName, depId, val, repoId) {
+        const list = [...getRepoExtraDeployments(repoName)];
+        const item = list.find(d => String(d.id) === String(depId));
+        if (item) {
+            item.deployed_branch = val;
+            saveRepoExtraDeployments(repoName, list, repoId);
+            showToast(`Branch updated to "${val}".`, 'success');
+        }
+    }
+
+    /**
+     * Handle inline database dropdown change for child deployment row
+     */
+    function handleExtraDeploymentDbChange(repoName, depId, val, repoId) {
+        const list = [...getRepoExtraDeployments(repoName)];
+        const item = list.find(d => String(d.id) === String(depId));
+        if (item) {
+            item.database = val;
+            saveRepoExtraDeployments(repoName, list, repoId);
+            showToast(`Database updated to "${val}".`, 'success');
+        }
+    }
+
+    /**
+     * Toggle Auth status for child deployment row (None -> In Progress -> Done -> None)
+     */
+    function toggleExtraDeploymentAuth(repoName, depId, repoId) {
+        const list = [...getRepoExtraDeployments(repoName)];
+        const item = list.find(d => String(d.id) === String(depId));
+        if (item) {
+            let next = 'None';
+            const cur = item.auth || 'None';
+            if (cur === 'None') next = 'In Progress';
+            else if (cur === 'In Progress') next = 'Done';
+            else if (cur === 'Done') next = 'None';
+
+            item.auth = next;
+            saveRepoExtraDeployments(repoName, list, repoId);
+            showToast(`Auth status updated to "${next}".`, 'success');
+        }
+    }
+
+    /**
+     * Handle inline AI tool change for child deployment row
+     */
+    function handleExtraDeploymentAiChange(repoName, depId, val, repoId) {
+        const list = [...getRepoExtraDeployments(repoName)];
+        const item = list.find(d => String(d.id) === String(depId));
+        if (item) {
+            item.ai_tool = val;
+            saveRepoExtraDeployments(repoName, list, repoId);
+            showToast(`AI Tool updated to "${val}".`, 'success');
+        }
+    }
+
+    /**
+     * Handle inline Prompt tool change for child deployment row
+     */
+    function handleExtraDeploymentPromptChange(repoName, depId, val, repoId) {
+        const list = [...getRepoExtraDeployments(repoName)];
+        const item = list.find(d => String(d.id) === String(depId));
+        if (item) {
+            item.prompt_explainer = val;
+            saveRepoExtraDeployments(repoName, list, repoId);
+            showToast(`Prompt tool updated to "${val}".`, 'success');
+        }
+    }
+
+    /**
+     * Render Auth badge button for child deployment row
+     */
+    function renderAuthBadgeButtonForChild(repoNameEsc, dep, repoId) {
+        const status = dep.auth || 'None';
+        const classes = getAuthStatusBadgeClasses(status);
+        const innerHtml = buildAuthStatusBadgeInnerHtml(status);
+        return `
+            <button onclick="window.toggleExtraDeploymentAuth('${repoNameEsc}', '${escapeHtml(dep.id)}', ${repoId})" 
+                    class="${classes}"
+                    title="Auth / Login status: ${escapeHtml(status)} (Click to toggle: None → In Progress → Done)">
+                ${innerHtml}
+            </button>
+        `;
+    }
+
+    /**
+     * Render Child Live Branch Deployment Row
+     */
+    function renderChildDeploymentRowHtml(repo, dep) {
+        const repoNameEsc = escapeHtml(repo.name);
+        const repoId = repo.id || 0;
+        const knownBranches = getRepoKnownBranches(repo);
+        const defaultBranch = repo.default_branch || 'main';
+        const activeBranch = getRepoLatestActiveBranch(repo);
+        const currentBranch = dep.deployed_branch || defaultBranch;
+        const isMatching = (activeBranch === currentBranch);
+
+        const allDbOptions = [
+            { value: 'none', label: 'None' },
+            { value: 'MySQL', label: 'MySQL' },
+            { value: 'PostgreSQL', label: 'PostgreSQL' },
+            { value: 'SQLite', label: 'SQLite' },
+            { value: 'MongoDB', label: 'MongoDB' },
+            { value: 'Redis', label: 'Redis' },
+            { value: 'Firebase', label: 'Firebase' },
+            { value: 'Supabase', label: 'Supabase' },
+            { value: 'Prisma', label: 'Prisma' },
+            { value: 'Other', label: 'Other' },
+        ];
+
+        return `
+        <tr class="border-b border-[#21262d] bg-[#0c1424]/40 hover:bg-[#0c1424]/70 border-l-2 border-blue-500/70 transition-colors group">
+            <!-- 1. Repository: tree connector ↳, muted repo name, and pill badge -->
+            <td class="py-2.5 px-4 pl-8">
+                <div class="flex items-center gap-2 flex-wrap">
+                    <span class="text-blue-400 font-mono text-sm select-none">↳</span>
+                    <span class="text-[#8b949e] font-mono text-xs font-semibold">${repoNameEsc}</span>
+                    <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-500/20 text-blue-400 border border-blue-500/40 select-none">Branch Deploy</span>
+                </div>
+                ${dep.notes ? `<div class="text-[11px] text-[#8b949e] truncate max-w-xs mt-0.5 ml-4">${escapeHtml(dep.notes)}</div>` : ''}
+            </td>
+
+            <!-- 2. Language -->
+            <td class="py-2.5 px-4 text-xs whitespace-nowrap text-[#6e7681]">
+                ${escapeHtml(repo.language || '-')}
+            </td>
+
+            <!-- 3. Dedicated Live App Column -->
+            <td class="py-2.5 px-4 whitespace-nowrap">
+                <div class="flex items-center gap-1.5">
+                    <a href="${escapeHtml(dep.custom_url)}" target="_blank" rel="noopener noreferrer"
+                       class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded bg-[#238636]/20 text-[#3fb950] border border-[#238636]/40 hover:bg-[#238636]/30 transition shadow-sm"
+                       title="Open live app: ${escapeHtml(dep.custom_url)}">
+                        <span>Visit App</span>
+                        <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"/></svg>
+                    </a>
+                    <button type="button" 
+                            onclick="window.openEditDeploymentModal('${repoNameEsc}', '${escapeHtml(dep.id)}', ${repoId})"
+                            class="p-1 rounded text-[#8b949e] hover:text-[#58a6ff] hover:bg-[#21262d] transition"
+                            title="Edit deployment details">
+                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/></svg>
+                    </button>
+                </div>
+            </td>
+
+            <!-- 4. Deployed Branch -->
+            <td class="py-2.5 px-4 whitespace-nowrap">
+                <div class="flex items-center gap-1.5">
+                    <select onchange="window.handleExtraDeploymentBranchChange('${repoNameEsc}', '${escapeHtml(dep.id)}', this.value, ${repoId})"
+                            class="bg-[#161b22] border border-blue-500/50 text-blue-300 focus:border-[#58a6ff] focus:ring-1 focus:ring-[#58a6ff] rounded-md px-2 py-1 text-xs outline-none cursor-pointer transition shadow-sm font-mono max-w-[130px] truncate"
+                            title="Branch: ${escapeHtml(currentBranch)}">
+                        ${knownBranches.map(b => `
+                            <option value="${escapeHtml(b)}" class="bg-[#161b22] text-[#e6edf3]" ${currentBranch === b ? 'selected' : ''}>
+                                ${escapeHtml(b)}${b === defaultBranch ? ' *' : ''}
+                            </option>
+                        `).join('')}
+                        ${!knownBranches.includes(currentBranch) ? `<option value="${escapeHtml(currentBranch)}" selected>${escapeHtml(currentBranch)}</option>` : ''}
+                    </select>
+                </div>
+            </td>
+
+            <!-- 5. Latest Active Branch status -->
+            <td class="py-2.5 px-4 whitespace-nowrap">
+                ${isMatching ? `
+                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono font-medium bg-[#161b22] text-[#3fb950] border border-[#238636]/40 select-none shadow-sm" title="Latest push matches branch (${escapeHtml(activeBranch)})">
+                        <svg class="w-3 h-3 text-[#3fb950]" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7v8a2 2 0 002 2h6M8 7V5a2 2 0 012-2h4.586a1 1 0 01.707.293l4.414 4.414a1 1 0 01.293.707V15a2 2 0 01-2 2h-2M8 7H6a2 2 0 00-2 2v10a2 2 0 002 2h8a2 2 0 002-2v-2"/></svg>
+                        <span>${escapeHtml(activeBranch)}</span>
+                        <svg class="w-2.5 h-2.5 text-[#3fb950] ml-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7"/></svg>
+                    </span>
+                ` : `
+                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono font-medium bg-[#161b22] text-[#8b949e] border border-[#30363d] select-none shadow-sm" title="Active: ${escapeHtml(activeBranch)} | Deployed: ${escapeHtml(currentBranch)}">
+                        <span>${escapeHtml(activeBranch)}</span>
+                    </span>
+                `}
+            </td>
+
+            <!-- 6. Tech Stack -->
+            <td class="py-2.5 px-4 whitespace-nowrap text-[#6e7681] text-xs">
+                -
+            </td>
+
+            <!-- 7. Database -->
+            <td class="py-2.5 px-4 whitespace-nowrap">
+                <select onchange="window.handleExtraDeploymentDbChange('${repoNameEsc}', '${escapeHtml(dep.id)}', this.value, ${repoId})"
+                        class="bg-[#161b22] text-[#e6edf3] border border-[#30363d] focus:border-[#58a6ff] rounded-md px-2 py-1 text-xs outline-none cursor-pointer transition shadow-sm font-medium">
+                    ${allDbOptions.map(c => `
+                        <option value="${c.value}" ${(dep.database || 'none') === c.value ? 'selected' : ''}>
+                            ${escapeHtml(c.label)}
+                        </option>
+                    `).join('')}
+                </select>
+            </td>
+
+            <!-- 8. Auth -->
+            <td class="py-2.5 px-4 whitespace-nowrap">
+                ${renderAuthBadgeButtonForChild(repoNameEsc, dep, repoId)}
+            </td>
+
+            <!-- 9. AI Dev -->
+            <td class="py-2.5 px-4 whitespace-nowrap">
+                <select onchange="window.handleExtraDeploymentAiChange('${repoNameEsc}', '${escapeHtml(dep.id)}', this.value, ${repoId})"
+                        class="bg-[#161b22] text-[#e6edf3] border border-[#30363d] focus:border-[#58a6ff] rounded-md px-2 py-1 text-xs outline-none cursor-pointer transition shadow-sm font-medium">
+                    ${AI_TOOL_CHOICES.map(c => `
+                        <option value="${c.value}" ${(dep.ai_tool || 'none') === c.value ? 'selected' : ''}>
+                            ${escapeHtml(c.label)}
+                        </option>
+                    `).join('')}
+                </select>
+            </td>
+
+            <!-- 10. Prompt -->
+            <td class="py-2.5 px-4 whitespace-nowrap">
+                <select onchange="window.handleExtraDeploymentPromptChange('${repoNameEsc}', '${escapeHtml(dep.id)}', this.value, ${repoId})"
+                        class="bg-[#161b22] text-[#e6edf3] border border-[#30363d] focus:border-[#58a6ff] rounded-md px-2 py-1 text-xs outline-none cursor-pointer transition shadow-sm font-medium">
+                    ${PROMPT_TOOL_CHOICES.map(c => `
+                        <option value="${c.value}" ${(dep.prompt_explainer || 'none') === c.value ? 'selected' : ''}>
+                            ${escapeHtml(c.label)}
+                        </option>
+                    `).join('')}
+                </select>
+            </td>
+
+            <!-- 11. Updated -->
+            <td class="py-2.5 px-4 text-xs whitespace-nowrap text-[#6e7681]">
+                -
+            </td>
+
+            <!-- 12. Pushed -->
+            <td class="py-2.5 px-4 text-xs whitespace-nowrap text-[#6e7681]">
+                -
+            </td>
+
+            <!-- 13. Stars & Size -->
+            <td class="py-2.5 px-4 text-xs whitespace-nowrap text-right text-[#6e7681]">
+                -
+            </td>
+
+            <!-- 14. Actions -->
+            <td class="py-2.5 px-4 text-right whitespace-nowrap">
+                <div class="inline-flex items-center gap-1 justify-end">
+                    <button type="button"
+                            onclick="window.openEditDeploymentModal('${repoNameEsc}', '${escapeHtml(dep.id)}', ${repoId})"
+                            class="p-1 rounded text-[#8b949e] hover:text-[#58a6ff] hover:bg-[#21262d] transition"
+                            title="Edit branch deployment">
+                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/></svg>
+                    </button>
+                    <button type="button"
+                            onclick="window.deleteExtraDeployment('${repoNameEsc}', '${escapeHtml(dep.id)}', ${repoId})"
+                            class="p-1 rounded text-[#8b949e] hover:text-[#f85149] hover:bg-[#21262d] transition"
+                            title="Delete branch deployment">
+                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
+                    </button>
+                </div>
+            </td>
+        </tr>
+        `;
+    }
+
+    /**
      * Render Deployed Branch table cell with inline dropdown and custom override pencil
      */
     function renderDeployedBranchCell(repo) {
@@ -1276,6 +1864,12 @@
                         class="p-1 rounded text-[#8b949e] hover:text-[#58a6ff] hover:bg-[#21262d] transition" 
                         title="Set custom branch name or reset to default">
                     <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/></svg>
+                </button>
+                <button type="button" 
+                        onclick="window.openAddDeploymentModal('${repoNameEsc}', ${repoId})" 
+                        class="p-1 rounded text-[#8b949e] hover:text-[#3fb950] hover:bg-[#21262d] transition" 
+                        title="Add deployed branch (extra live deployment for ${repoNameEsc})">
+                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/></svg>
                 </button>
             </div>
         `;
@@ -1917,6 +2511,25 @@
         resetBranchBtn: document.getElementById('resetBranchBtn'),
         cancelBranchBtn: document.getElementById('cancelBranchBtn'),
         saveBranchBtn: document.getElementById('saveBranchBtn'),
+        // Add / Edit Live Branch Deployment Modal
+        addDeploymentModal: document.getElementById('addDeploymentModal'),
+        addDeploymentModalBackdrop: document.getElementById('addDeploymentModalBackdrop'),
+        addDeploymentModalTitle: document.getElementById('addDeploymentModalTitle'),
+        addDeploymentModalRepoName: document.getElementById('addDeploymentModalRepoName'),
+        closeAddDeploymentModalBtn: document.getElementById('closeAddDeploymentModalBtn'),
+        cancelAddDeploymentBtn: document.getElementById('cancelAddDeploymentBtn'),
+        saveAddDeploymentBtn: document.getElementById('saveAddDeploymentBtn'),
+        addDeploymentForm: document.getElementById('addDeploymentForm'),
+        addDeploymentIdInput: document.getElementById('addDeploymentIdInput'),
+        addDeploymentBranchSelect: document.getElementById('addDeploymentBranchSelect'),
+        addDeploymentCustomBranchContainer: document.getElementById('addDeploymentCustomBranchContainer'),
+        addDeploymentCustomBranchInput: document.getElementById('addDeploymentCustomBranchInput'),
+        addDeploymentUrlInput: document.getElementById('addDeploymentUrlInput'),
+        addDeploymentDbSelect: document.getElementById('addDeploymentDbSelect'),
+        addDeploymentAuthSelect: document.getElementById('addDeploymentAuthSelect'),
+        addDeploymentAiSelect: document.getElementById('addDeploymentAiSelect'),
+        addDeploymentPromptSelect: document.getElementById('addDeploymentPromptSelect'),
+        addDeploymentNotesInput: document.getElementById('addDeploymentNotesInput'),
         // Stat Counters
         statTotalRepos: document.getElementById('statTotalRepos'),
         statShowingRepos: document.getElementById('statShowingRepos'),
@@ -2631,9 +3244,18 @@
                 ? `<span class="px-2 py-0.5 rounded text-[11px] font-medium bg-[#382352] text-[#d2a8ff] border border-[#a371f7]/40">Private</span>`
                 : `<span class="px-2 py-0.5 rounded text-[11px] font-medium bg-[#1b2533] text-[#79c0ff] border border-[#388bfd]/30">Public</span>`;
 
+            const extraDeployments = getRepoExtraDeployments(repo);
+            const hasExtra = extraDeployments.length > 0;
+            const parentBorderClass = hasExtra ? 'border-l-2 border-blue-500/70' : '';
+            const totalLiveBadge = hasExtra ? `
+                <span class="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-blue-500/20 text-blue-400 border border-blue-500/40 select-none" 
+                      title="${extraDeployments.length + 1} live branch deployments configured">
+                    ${extraDeployments.length + 1} Live
+                </span>
+            ` : '';
 
             rowsHtml += `
-            <tr class="border-b border-[#21262d] hover:bg-[#161b22]/70 transition-colors group ${isLatest ? 'bg-[#238636]/5' : ''}">
+            <tr class="border-b border-[#21262d] hover:bg-[#161b22]/70 transition-colors group ${isLatest ? 'bg-[#238636]/5' : ''} ${parentBorderClass}">
                 <!-- Name & Visibility & Direct Copy Name -->
                 <td class="py-3 px-4">
                     <div class="flex items-center gap-2 flex-wrap">
@@ -2652,6 +3274,7 @@
                         </button>
 
                         ${visibilityBadge}
+                        ${totalLiveBadge}
                         ${repo.fork ? `<span class="text-[11px] text-[#8b949e]">(Fork)</span>` : ''}
                         ${isLatest ? `
                             <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#238636]/25 text-[#3fb950] border border-[#238636] animate-pulse">
@@ -2752,6 +3375,12 @@
                 </td>
             </tr>
             `;
+
+            if (hasExtra) {
+                extraDeployments.forEach(dep => {
+                    rowsHtml += renderChildDeploymentRowHtml(repo, dep);
+                });
+            }
         });
 
         elements.repoList.innerHTML = `
@@ -3329,6 +3958,34 @@
             elements.resetBranchBtn.addEventListener('click', handleResetBranch);
         }
 
+        // Add / Edit Live Branch Deployment Modal events
+        if (elements.closeAddDeploymentModalBtn) {
+            elements.closeAddDeploymentModalBtn.addEventListener('click', closeAddDeploymentModal);
+        }
+        if (elements.cancelAddDeploymentBtn) {
+            elements.cancelAddDeploymentBtn.addEventListener('click', closeAddDeploymentModal);
+        }
+        if (elements.addDeploymentModalBackdrop) {
+            elements.addDeploymentModalBackdrop.addEventListener('click', closeAddDeploymentModal);
+        }
+        if (elements.addDeploymentForm) {
+            elements.addDeploymentForm.addEventListener('submit', handleAddDeploymentSubmit);
+        }
+        if (elements.addDeploymentBranchSelect) {
+            elements.addDeploymentBranchSelect.addEventListener('change', (e) => {
+                if (elements.addDeploymentCustomBranchContainer) {
+                    if (e.target.value === '__CUSTOM__') {
+                        elements.addDeploymentCustomBranchContainer.classList.remove('hidden');
+                        if (elements.addDeploymentCustomBranchInput) {
+                            elements.addDeploymentCustomBranchInput.focus();
+                        }
+                    } else {
+                        elements.addDeploymentCustomBranchContainer.classList.add('hidden');
+                    }
+                }
+            });
+        }
+
         // Work Notes Drawer events
         if (elements.notesToggleBtn) {
             elements.notesToggleBtn.addEventListener('click', openNotesDrawer);
@@ -3368,6 +4025,10 @@
 
             // Esc to close notes drawer or modal
             if (e.key === 'Escape') {
+                if (elements.addDeploymentModal && !elements.addDeploymentModal.classList.contains('hidden')) {
+                    closeAddDeploymentModal();
+                    return;
+                }
                 if (elements.branchModal && !elements.branchModal.classList.contains('hidden')) {
                     closeBranchModal();
                     return;
@@ -3502,6 +4163,42 @@
 
     window.saveChanges = function () {
         syncAllMetadataToServer(true);
+    };
+
+    window.openAddDeploymentModal = function (repoName, repoId) {
+        openAddDeploymentModal(repoName, repoId);
+    };
+
+    window.openEditDeploymentModal = function (repoName, depId, repoId) {
+        openAddDeploymentModal(repoName, repoId, depId);
+    };
+
+    window.closeAddDeploymentModal = function () {
+        closeAddDeploymentModal();
+    };
+
+    window.deleteExtraDeployment = function (repoName, depId, repoId) {
+        deleteExtraDeployment(repoName, depId, repoId);
+    };
+
+    window.handleExtraDeploymentBranchChange = function (repoName, depId, val, repoId) {
+        handleExtraDeploymentBranchChange(repoName, depId, val, repoId);
+    };
+
+    window.handleExtraDeploymentDbChange = function (repoName, depId, val, repoId) {
+        handleExtraDeploymentDbChange(repoName, depId, val, repoId);
+    };
+
+    window.toggleExtraDeploymentAuth = function (repoName, depId, repoId) {
+        toggleExtraDeploymentAuth(repoName, depId, repoId);
+    };
+
+    window.handleExtraDeploymentAiChange = function (repoName, depId, val, repoId) {
+        handleExtraDeploymentAiChange(repoName, depId, val, repoId);
+    };
+
+    window.handleExtraDeploymentPromptChange = function (repoName, depId, val, repoId) {
+        handleExtraDeploymentPromptChange(repoName, depId, val, repoId);
     };
 
     // Initialize application
