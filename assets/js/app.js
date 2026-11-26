@@ -162,10 +162,10 @@
         }
 
         // Update branch tracking cells
-        const depCells = document.querySelectorAll(`td[data-cell-dep-branch="${CSS.escape(repoName)}"]`);
+        const depCells = document.querySelectorAll(`[data-cell-dep-branch="${CSS.escape(repoName)}"]`);
         depCells.forEach(cell => { cell.innerHTML = renderDeployedBranchCell(repo); });
 
-        const actCells = document.querySelectorAll(`td[data-cell-act-branch="${CSS.escape(repoName)}"]`);
+        const actCells = document.querySelectorAll(`[data-cell-act-branch="${CSS.escape(repoName)}"]`);
         actCells.forEach(cell => { cell.innerHTML = renderLatestActiveBranchCell(repo); });
     }
 
@@ -1130,30 +1130,64 @@
     }
 
     /**
-     * Collect known and common branches for dropdown options
+     * Collect actual repository branches for dropdown options and quick pills
+     * Returns: Array of branch name strings with default_branch strictly first
      */
     function getRepoKnownBranches(repo) {
         if (!repo) return ['main'];
-        const repoName = typeof repo === 'string' ? repo : repo.name;
-        const defaultBranch = repo.default_branch || 'main';
-        const inspection = (repoName && state.inspections[repoName]) || (typeof repo === 'object' && repo ? repo.inspection : null);
+        let repoObj = (repo && typeof repo === 'object') ? repo : null;
+        if (!repoObj && typeof repo === 'string') {
+            repoObj = state.repositories.find(r => r.name === repo) || null;
+        }
 
-        const list = new Set();
-        list.add(defaultBranch);
+        const defaultBranch = (repoObj && repoObj.default_branch) ? repoObj.default_branch : 'main';
+        const repoName = repoObj ? repoObj.name : (typeof repo === 'string' ? repo : '');
 
-        if (inspection && Array.isArray(inspection.branches)) {
-            inspection.branches.forEach(b => {
-                if (b && typeof b === 'string') list.add(b.trim());
+        const list = [];
+        const seen = new Set();
+
+        // 1. Always place repo.default_branch first
+        list.push(defaultBranch);
+        seen.add(defaultBranch);
+
+        // 2. Add actual branches from repo.branches (returned by api.php)
+        if (repoObj && Array.isArray(repoObj.branches)) {
+            repoObj.branches.forEach(b => {
+                if (b && typeof b === 'string') {
+                    const clean = b.trim();
+                    if (clean && !seen.has(clean)) {
+                        list.push(clean);
+                        seen.add(clean);
+                    }
+                }
             });
         }
 
-        // Standard conventions
-        ['main', 'master', 'production', 'gh-pages', 'release', 'develop'].forEach(b => list.add(b));
+        // Also check inspection branches if present and not yet added
+        const inspection = (repoName && state.inspections[repoName]) || (repoObj ? repoObj.inspection : null);
+        if (inspection && Array.isArray(inspection.branches)) {
+            inspection.branches.forEach(b => {
+                if (b && typeof b === 'string') {
+                    const clean = b.trim();
+                    if (clean && !seen.has(clean)) {
+                        list.push(clean);
+                        seen.add(clean);
+                    }
+                }
+            });
+        }
 
-        const current = getRepoDeployedBranch(repo);
-        if (current) list.add(current);
+        // 3. The currently saved deployed_branch from metadata if not already present in repo.branches
+        const currentSaved = getMetadataValue(state.metadata.deployed_branch, repoObj || repoName);
+        if (currentSaved && typeof currentSaved === 'string') {
+            const cleanSaved = currentSaved.trim();
+            if (cleanSaved && !seen.has(cleanSaved)) {
+                list.push(cleanSaved);
+                seen.add(cleanSaved);
+            }
+        }
 
-        return Array.from(list);
+        return list;
     }
 
     /**
@@ -1186,14 +1220,15 @@
      * Update branch cells in DOM across list, grid, and modal
      */
     function updateRepoBranchDOM(repoName, repo) {
+        const repoObj = repo || state.repositories.find(r => r.name === repoName) || { name: repoName };
         const depCells = document.querySelectorAll(`[data-cell-dep-branch="${CSS.escape(repoName)}"]`);
         depCells.forEach(cell => {
-            cell.outerHTML = renderDeployedBranchCell(repo);
+            cell.innerHTML = renderDeployedBranchCell(repoObj);
         });
 
         const actCells = document.querySelectorAll(`[data-cell-act-branch="${CSS.escape(repoName)}"]`);
         actCells.forEach(cell => {
-            cell.outerHTML = renderLatestActiveBranchCell(repo);
+            cell.innerHTML = renderLatestActiveBranchCell(repoObj);
         });
 
         if (state.viewMode === 'grid') {
@@ -1209,6 +1244,7 @@
         const repoNameEsc = escapeHtml(repo.name);
         const repoId = repo.id || 0;
         const currentBranch = info.branch;
+        const defaultBranch = repo.default_branch || 'main';
         const knownBranches = getRepoKnownBranches(repo);
 
         let borderClass = 'border-[#30363d] text-[#c9d1d9]';
@@ -1219,7 +1255,7 @@
         }
 
         return `
-            <div class="flex items-center gap-1.5" data-cell-dep-branch="${repoNameEsc}">
+            <div class="flex items-center gap-1.5">
                 <div class="relative inline-flex items-center">
                     <select data-repo-branch-name="${repoNameEsc}"
                             data-repo-branch-id="${repoId}"
@@ -1228,7 +1264,7 @@
                             title="Deployed Branch: ${escapeHtml(currentBranch)}${info.isCustom ? ' (Custom Override)' : (info.isPages ? ' (GitHub Pages)' : ' (Default)')}">
                         ${knownBranches.map(b => `
                             <option value="${escapeHtml(b)}" class="bg-[#161b22] text-[#e6edf3]" ${currentBranch === b ? 'selected' : ''}>
-                                ${escapeHtml(b)}${b === repo.default_branch ? ' *' : ''}
+                                ${escapeHtml(b)}${b === defaultBranch ? ' *' : ''}
                             </option>
                         `).join('')}
                         <option value="__CUSTOM__" class="bg-[#21262d] text-[#58a6ff] font-sans">+ Custom...</option>
@@ -1256,7 +1292,7 @@
 
         if (isMatching) {
             return `
-                <div class="inline-flex items-center gap-1.5" data-cell-act-branch="${repoNameEsc}">
+                <div class="inline-flex items-center gap-1.5">
                     <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono font-medium bg-[#161b22] text-[#3fb950] border border-[#238636]/40 select-none shadow-sm" 
                           title="Latest push matches deployed branch (${escapeHtml(activeBranch)})">
                         <svg class="w-3 h-3 text-[#3fb950]" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7v8a2 2 0 002 2h6M8 7V5a2 2 0 012-2h4.586a1 1 0 01.707.293l4.414 4.414a1 1 0 01.293.707V15a2 2 0 01-2 2h-2M8 7H6a2 2 0 00-2 2v10a2 2 0 002 2h8a2 2 0 002-2v-2"/></svg>
@@ -1267,7 +1303,7 @@
             `;
         } else {
             return `
-                <div class="inline-flex items-center gap-1.5" data-cell-act-branch="${repoNameEsc}">
+                <div class="inline-flex items-center gap-1.5">
                     <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-[#2a1708] text-[#f0883e] border border-[#f0883e]/50 select-none shadow-sm" 
                           title="Recent activity detected on different branch: ${escapeHtml(activeBranch)} (Deployed is: ${escapeHtml(depInfo.branch)})">
                         <svg class="w-3 h-3 text-[#f0883e]" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7v8a2 2 0 002 2h6M8 7V5a2 2 0 012-2h4.586a1 1 0 01.707.293l4.414 4.414a1 1 0 01.293.707V15a2 2 0 01-2 2h-2M8 7H6a2 2 0 00-2 2v10a2 2 0 002 2h8a2 2 0 002-2v-2"/></svg>
@@ -1384,7 +1420,7 @@
             openBranchModal(repoName, repoId);
             const repo = state.repositories.find(r => r.name === repoName || (repoId && r.id === repoId));
             if (repo) {
-                updateRepoBranchDOM(repo);
+                updateRepoBranchDOM(repoName, repo);
             }
             return;
         }

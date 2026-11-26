@@ -272,12 +272,16 @@ if ($cacheEnabled && !$forceRefresh && file_exists($cacheFile)) {
                 foreach ($decodedCache['repositories'] as &$cRepo) {
                     $rName = $cRepo['name'] ?? '';
                     $rId = isset($cRepo['id']) ? (string)$cRepo['id'] : '';
+                    if (!isset($cRepo['branches']) || !is_array($cRepo['branches']) || empty($cRepo['branches'])) {
+                        $cRepo['branches'] = [$cRepo['default_branch'] ?? 'main'];
+                    }
                     $cRepo['user_metadata'] = [
                         'database' => $currentMetadata['database'][$rName] ?? ($currentMetadata['database'][$rId] ?? null),
                         'auth' => $currentMetadata['auth'][$rName] ?? ($currentMetadata['auth'][$rId] ?? null),
                         'ai_tool' => $currentMetadata['ai_tool'][$rName] ?? ($currentMetadata['ai_tool'][$rId] ?? null),
                         'prompt_tool' => $currentMetadata['prompt_tool'][$rName] ?? ($currentMetadata['prompt_tool'][$rId] ?? null),
                         'live_url' => $currentMetadata['live_url'][$rName] ?? ($currentMetadata['live_url'][$rId] ?? null),
+                        'deployed_branch' => $currentMetadata['deployed_branch'][$rName] ?? ($currentMetadata['deployed_branch'][$rId] ?? null),
                     ];
                 }
                 unset($cRepo);
@@ -373,6 +377,132 @@ function parseRateLimits(array $headers): array {
         'seconds_until_reset' => $secondsUntilReset,
         'used' => $used,
     ];
+}
+
+/**
+ * Fetch real branches for multiple repositories in parallel using curl_multi
+ *
+ * @param array &$repositories List of repository items (modified in-place)
+ * @param string $token GitHub PAT
+ * @param array $config Configuration settings
+ * @param int $batchSize Number of parallel requests per batch (default 20)
+ */
+function fetchRepositoriesBranchesParallel(array &$repositories, string $token, array $config, int $batchSize = 20): void {
+    if (empty($repositories)) {
+        return;
+    }
+
+    $apiBaseUrl = rtrim($config['api_base_url'] ?? 'https://api.github.com', '/');
+    $timeout = min(15, max(5, (int)($config['timeout'] ?? 15)));
+    $userAgent = $config['user_agent'] ?? 'All-Repos-Explorer/1.0';
+
+    $headers = [
+        'Authorization: Bearer ' . $token,
+        'Accept: application/vnd.github+json',
+        'X-GitHub-Api-Version: 2022-11-28',
+    ];
+
+    // Batch repositories into groups of $batchSize (e.g. 20)
+    $repoIndices = array_keys($repositories);
+    $chunks = array_chunk($repoIndices, $batchSize);
+
+    foreach ($chunks as $chunk) {
+        $mh = curl_multi_init();
+        $curlHandles = [];
+
+        foreach ($chunk as $idx) {
+            $repo = $repositories[$idx];
+            $defaultBranch = !empty($repo['default_branch']) ? (string)$repo['default_branch'] : 'main';
+
+            // Resolve repository owner
+            $owner = !empty($repo['owner']) ? (string)$repo['owner'] : '';
+            if (empty($owner) && !empty($repo['full_name']) && strpos($repo['full_name'], '/') !== false) {
+                $parts = explode('/', $repo['full_name'], 2);
+                $owner = $parts[0];
+            }
+            $repoName = !empty($repo['name']) ? (string)$repo['name'] : '';
+
+            if (empty($owner) || empty($repoName)) {
+                $repositories[$idx]['branches'] = [$defaultBranch];
+                continue;
+            }
+
+            $endpoint = sprintf('/repos/%s/%s/branches?per_page=100', rawurlencode($owner), rawurlencode($repoName));
+            $url = $apiBaseUrl . '/' . ltrim($endpoint, '/');
+
+            $ch = curl_init();
+            curl_setopt($ch, CURLOPT_URL, $url);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+            curl_setopt($ch, CURLOPT_USERAGENT, $userAgent);
+            curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+
+            curl_multi_add_handle($mh, $ch);
+            $curlHandles[$idx] = $ch;
+        }
+
+        if (empty($curlHandles)) {
+            curl_multi_close($mh);
+            continue;
+        }
+
+        // Execute batch in parallel
+        $running = null;
+        do {
+            $status = curl_multi_exec($mh, $running);
+            if ($running > 0) {
+                if (curl_multi_select($mh, 0.2) === -1) {
+                    usleep(10000); // 10ms sleep to avoid CPU spin
+                }
+            }
+        } while ($running > 0 && $status === CURLM_OK);
+
+        // Process results
+        foreach ($curlHandles as $idx => $ch) {
+            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $responseBody = curl_multi_getcontent($ch);
+            $defaultBranch = !empty($repositories[$idx]['default_branch']) ? (string)$repositories[$idx]['default_branch'] : 'main';
+            $branchesList = [];
+
+            if ($httpCode === 200 && !empty($responseBody)) {
+                $decoded = json_decode($responseBody, true);
+                if (is_array($decoded)) {
+                    foreach ($decoded as $b) {
+                        if (!empty($b['name']) && is_string($b['name'])) {
+                            $bName = trim($b['name']);
+                            if (!empty($bName)) {
+                                $branchesList[] = $bName;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!empty($branchesList)) {
+                // Ensure default branch is first
+                if (in_array($defaultBranch, $branchesList, true)) {
+                    $otherBranches = array_values(array_filter($branchesList, function($b) use ($defaultBranch) {
+                        return $b !== $defaultBranch;
+                    }));
+                    array_unshift($otherBranches, $defaultBranch);
+                    $branchesList = $otherBranches;
+                } else {
+                    array_unshift($branchesList, $defaultBranch);
+                }
+            } else {
+                // Fall back safely to [repo.default_branch]
+                $branchesList = [$defaultBranch];
+            }
+
+            $repositories[$idx]['branches'] = $branchesList;
+
+            curl_multi_remove_handle($mh, $ch);
+            curl_close($ch);
+        }
+
+        curl_multi_close($mh);
+    }
 }
 
 /**
@@ -771,7 +901,7 @@ function inspectRepository(string $owner, string $repoName, string $branch, stri
     // Fetch repository branches
     $branchesList = [$targetBranch];
     $pagesBranch = null;
-    $branchesRes = makeGitHubRequest(sprintf('/repos/%s/%s/branches?per_page=30', urlencode($owner), urlencode($repoName)), $token, $config);
+    $branchesRes = makeGitHubRequest(sprintf('/repos/%s/%s/branches?per_page=100', urlencode($owner), urlencode($repoName)), $token, $config);
     if ($branchesRes['status'] === 200) {
         $branchesData = json_decode($branchesRes['body'], true);
         if (is_array($branchesData)) {
@@ -782,7 +912,16 @@ function inspectRepository(string $owner, string $repoName, string $branch, stri
                 }
             }
             if (!empty($names)) {
-                $branchesList = $names;
+                if (in_array($targetBranch, $names, true)) {
+                    $otherBranches = array_values(array_filter($names, function($b) use ($targetBranch) {
+                        return $b !== $targetBranch;
+                    }));
+                    array_unshift($otherBranches, $targetBranch);
+                    $branchesList = $otherBranches;
+                } else {
+                    array_unshift($names, $targetBranch);
+                    $branchesList = $names;
+                }
             }
         }
     }
@@ -948,6 +1087,16 @@ if ($action === 'branches') {
     }
     if (empty($branchesList)) {
         $branchesList = [$defaultBranch];
+    } else {
+        if (in_array($defaultBranch, $branchesList, true)) {
+            $otherBranches = array_values(array_filter($branchesList, function($b) use ($defaultBranch) {
+                return $b !== $defaultBranch;
+            }));
+            array_unshift($otherBranches, $defaultBranch);
+            $branchesList = $otherBranches;
+        } else {
+            array_unshift($branchesList, $defaultBranch);
+        }
     }
 
     $latestActiveBranch = $defaultBranch;
@@ -1058,7 +1207,9 @@ while ($page <= $maxPages) {
             'homepage' => !empty($repo['homepage']) ? trim($repo['homepage']) : null,
             'clone_url' => $repo['clone_url'], // HTTPS clone URL
             'ssh_url' => $repo['ssh_url'],     // SSH clone URL
+            'owner' => $repo['owner']['login'] ?? ($userProfile['login'] ?? ''),
             'default_branch' => $repo['default_branch'] ?? 'main',
+            'branches' => [$repo['default_branch'] ?? 'main'],
             'language' => $repo['language'] ?? null,
             'languages_url' => $repo['languages_url'] ?? '',
             'stargazers_count' => (int)($repo['stargazers_count'] ?? 0),
@@ -1102,6 +1253,9 @@ while ($page <= $maxPages) {
 
     $page++;
 }
+
+// Fetch actual repository branches in parallel using curl_multi
+fetchRepositoriesBranchesParallel($allRepositories, $token, $config, 20);
 
 // 3. Compute summary statistics
 $totalRepos = count($allRepositories);
